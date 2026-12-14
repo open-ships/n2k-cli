@@ -27,6 +27,7 @@ jobs:
     uses: open-ships/ci/.github/workflows/release-go.yaml@95d4b3ed5452a99525c240688de146553e57cee0 # shared CI v1.2.0 candidate
     with:
       commit-sha: ${{ github.event.workflow_run.head_sha }}
+      go-version: "1.26.12"
       project-name: n2k-cli
       distribution: goreleaser
       release-title-with-date: true
