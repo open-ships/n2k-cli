@@ -10,6 +10,9 @@ Powered by the [`open-ships/n2k`](https://github.com/open-ships/n2k) Go library.
 
 ## Installation
 
+Run this command in a shell on macOS or Linux, or in Git Bash on Windows.
+On Windows the installer uses `unzip` if available, then falls back to the
+built-in `tar.exe`.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/open-ships/n2k-cli/main/install.sh | sh
