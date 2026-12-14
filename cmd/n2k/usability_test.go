@@ -11,9 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"charm.land/bubbles/v2/list"
 	tea "charm.land/bubbletea/v2"
-	"charm.land/huh/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/open-ships/n2k"
 	"github.com/stretchr/testify/require"
@@ -138,57 +136,60 @@ func TestFilterAndAddressErrorsPrecedeSourceIO(t *testing.T) {
 	require.ErrorContains(t, err, "--file requires <path>")
 }
 
+func pressPrompt(m promptModel, keys ...rune) promptModel {
+	for _, key := range keys {
+		msg := tea.KeyPressMsg{Code: key}
+		if key >= 32 && key < 127 {
+			msg.Text = string(key)
+		}
+		updated, _ := m.Update(msg)
+		m = updated.(promptModel)
+	}
+	return m
+}
+
 func TestPaletteEscapeClearsAppliedFilterBeforeQuitting(t *testing.T) {
-	model := newPaletteModel()
-	model.list.SetFilterText("pgn")
-	model.list.SetFilterState(list.FilterApplied)
-	updated, _ := model.Update(tea.KeyPressMsg(tea.Key{Code: tea.KeyEscape}))
-	model = updated.(paletteModel)
-	require.False(t, model.canceled)
-	require.Equal(t, list.Unfiltered, model.list.FilterState())
-	updated, _ = model.Update(tea.KeyPressMsg(tea.Key{Code: tea.KeyEscape}))
-	require.True(t, updated.(paletteModel).canceled)
+	m := pressPrompt(newPrompt(menuQuestion()), '/', 'p', 'g', 'n')
+	require.True(t, m.search)
+	m = pressPrompt(m, tea.KeyEscape)
+	require.False(t, m.done)
+	require.False(t, m.search)
+	require.Len(t, m.items, 7)
+	m = pressPrompt(m, tea.KeyEscape)
+	require.ErrorIs(t, m.err, errCancel)
 }
 
 func TestFilteredPaletteDoesNotOpenHiddenNumberShortcut(t *testing.T) {
-	model := newPaletteModel()
-	model.list.SetFilterText("pgn")
-	model.list.SetFilterState(list.FilterApplied)
-	updated, _ := model.Update(tea.KeyPressMsg(tea.Key{Code: '3', Text: "3"}))
-	require.Empty(t, updated.(paletteModel).selected)
+	m := pressPrompt(newPrompt(menuQuestion()), '/', 'p', 'g', 'n', '3')
+	require.False(t, m.done)
+	require.Empty(t, m.answer)
 }
 
 func TestWizardTabCompletesWithoutSubmittingPartialInput(t *testing.T) {
-	value := "test"
-	input := huh.NewInput().Value(&value).Suggestions([]string{"testdata/sample.log"}).Validate(existingPath)
-	input.WithKeyMap(wizardKeyMap())
-	input.Focus()
-	updated, _ := input.Update(tea.KeyPressMsg(tea.Key{Code: tea.KeyTab}))
-	require.Equal(t, "testdata/sample.log", value)
-	require.NotContains(t, updated.View(), "cannot read")
+	q := question{value: "test", validate: existingPath, complete: func(string) []string { return []string{"testdata/sample.log"} }}
+	m := pressPrompt(newPrompt(q), tea.KeyTab)
+	require.Equal(t, "testdata/sample.log", m.input.Value())
+	require.False(t, m.done)
+	require.Empty(t, m.problem)
 }
 
-func TestFormEscapeLetsSearchHandleItsOwnKey(t *testing.T) {
-	field := huh.NewSelect[string]().Options(huh.NewOption("Vessel Heading", "127250"))
-	form := huh.NewForm(huh.NewGroup(field))
-	filter := formKeyFilter(form)
-	field.Focus()
-	field.Update(tea.KeyPressMsg(tea.Key{Code: '/', Text: "/"}))
-	escape := tea.KeyPressMsg(tea.Key{Code: tea.KeyEscape})
-	require.Equal(t, "esc", filter(nil, escape).(tea.KeyPressMsg).String())
-	field.Focus()
-	field.Update(tea.KeyPressMsg(tea.Key{Code: 'h', Text: "h"}))
-	field.Update(escape) // Finish entering the filter.
-	require.Equal(t, "esc", filter(nil, escape).(tea.KeyPressMsg).String())
-	field.Update(escape) // Clear the applied filter.
-	require.Equal(t, "ctrl+c", filter(nil, escape).(tea.KeyPressMsg).String())
+func TestFormEscapeClearsSearchBeforeCanceling(t *testing.T) {
+	q, _ := defaultWizardConfig("pgn").field("pgn")
+	m := pressPrompt(newPrompt(q), '/', 'z', 'z', 'z', 'z', tea.KeyEnter)
+	require.False(t, m.done)
+	require.Contains(t, m.View().Content, "No matches")
+	m = pressPrompt(m, tea.KeyEscape)
+	require.False(t, m.done)
+	require.Len(t, m.items, len(q.options))
+	m = pressPrompt(m, tea.KeyEscape)
+	require.ErrorIs(t, m.err, errCancel)
 }
 
 func TestCompactPaletteKeepsControlsInsideTerminal(t *testing.T) {
 	for _, size := range [][2]int{{80, 24}, {40, 12}, {30, 10}, {20, 6}} {
-		model := newPaletteModel()
+		model := newPrompt(menuQuestion())
 		updated, _ := model.Update(tea.WindowSizeMsg{Width: size[0], Height: size[1]})
-		view := updated.(paletteModel).View().Content
+		view := updated.(promptModel).View().Content
 		require.LessOrEqual(t, lipgloss.Width(view), size[0])
 		require.LessOrEqual(t, lipgloss.Height(view), size[1])
 		if size[0] >= 30 {
@@ -214,7 +215,7 @@ func TestReadableInspectionAndJSONDefaults(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, stdout, "MANUFACTURER")
 	require.Contains(t, stdout, "LAST SEEN")
-	stdout, _, err = executeCommand(context.Background(), "validate", "--file", "../../testdata/sample.log")
+	stdout, _, err = executeCommand(context.Background(), "validate", "--file", "../../testdata/undecodable.log")
 	require.NoError(t, err)
 	var summary validationSummary
 	require.NoError(t, json.Unmarshal([]byte(stdout), &summary))
@@ -224,9 +225,11 @@ func TestReadableInspectionAndJSONDefaults(t *testing.T) {
 	}
 	require.Equal(t, summary.Undecodable, total)
 	require.Positive(t, total)
-	stdout, _, err = executeCommand(context.Background(), "validate", "--file", "../../testdata/sample.log", "--output", "text", "--strict")
+	stdout, _, err = executeCommand(context.Background(), "validate", "--file", "../../testdata/undecodable.log", "--output", "text", "--strict")
 	require.Error(t, err)
-	require.Contains(t, stdout, "UNDECODABLE")
+	require.Contains(t, stdout, "PGN 65792 · 1 undecodable")
+	require.Contains(t, stdout, "Decoder coverage  50.0%")
+	require.Contains(t, stdout, "--file ../../testdata/undecodable.log")
 	require.Contains(t, stdout, "--unknown --filter")
 }
 
@@ -243,7 +246,8 @@ func TestInteractiveExecutionReportsSaveAndEmptyFilter(t *testing.T) {
 	config := defaultWizardConfig("record")
 	config.file = "../../testdata/sample.log"
 	config.outputPath = filepath.Join(t.TempDir(), "saved.log")
-	require.NoError(t, app.executeInteractive(context.Background(), config))
+	_, runErr := (&guide{app: app, ctx: context.Background()}).execute(config)
+	require.NoError(t, runErr)
 	require.Empty(t, out.String())
 	require.Contains(t, status.String(), "Saved capture: "+config.outputPath)
 	require.Contains(t, status.String(), "observations saved")
@@ -251,7 +255,8 @@ func TestInteractiveExecutionReportsSaveAndEmptyFilter(t *testing.T) {
 	config = defaultWizardConfig("sniff")
 	config.file = "../../testdata/sample.log"
 	config.filter = "pgn == 999999"
-	require.NoError(t, app.executeInteractive(context.Background(), config))
+	_, runErr = (&guide{app: app, ctx: context.Background()}).execute(config)
+	require.NoError(t, runErr)
 	require.Contains(t, status.String(), "No matching traffic")
 }
 

@@ -31,11 +31,39 @@ Homebrew upgrades are also available directly:
 brew upgrade --cask open-ships/tap/n2k
 ```
 
-## Why `n2k`?
+## Try it without hardware
 
+Run `n2k` to open the menu. Press **1**, select **Try the sample capture**,
+then **Choose a message by name or PGN**. Press `/`, type `water depth`, and
+press Enter to select it. Review the settings and choose **View messages**.
+The sample includes six water depth readings of 2.7 m.
 
-![The n2k command center showing searchable decode, record, replay, validate, device, schema, and update workflows](.github/tui.svg)
+```text
+  n2k   NMEA 2000
+  What would you like to do?
 
+  > 1  View messages
+    2  Record traffic
+    3  Replay a capture
+    4  Check decoding
+    5  Find devices
+    6  Look up a message (PGN)
+    7  Check for updates
+
+  Read live traffic or quickly inspect a saved capture. Try the sample without
+  hardware.
+
+  1–7 choose   ↑↓ move   enter open   / search   ? help   q quit
+```
+
+You can also use the built-in sample directly from the shell.
+
+```bash
+n2k sniff --sample --output text --filter 'pgn == 128267'
+n2k devices --sample --output text
+n2k validate --sample --output text
+n2k pgn heading --output text
+```
 
 ![The n2k CLI decoding a sailing-vessel capture into typed JSON lines with PGNs and exact wire values](.github/demo.svg)
 
@@ -51,45 +79,39 @@ brew upgrade --cask open-ships/tap/n2k
 | Understand a PGN | Autocomplete every known PGN and inspect fields, units, ranges, and confidence. |
 
 
-## Rich terminal workflows
+## Interactive controls
 
-### Interactive command center
+Use the arrow keys and Enter to choose. The `>` marker works without color.
+Press `?` for help, `/` to search a list, Tab to complete an input, and
+Shift+Tab to go back. Esc clears a search before leaving a workflow.
+Use Page Up and Page Down to read a long preview on a small terminal.
 
-Launch the TUI:
+The review shows the source, the effect of running the command, and the
+equivalent shell command. **Advanced settings** includes options such as
+JSON output, undecodable messages, playback speed and discovery timeouts.
 
-```bash
-n2k
-```
+### Viewing traffic
 
-The command center provides:
+| Key | Action |
+| --- | --- |
+| Space | Pause or resume file playback. On live sources, freeze or resume the display while collection continues. |
+| ↑ / ↓, Page Up / Page Down | Move through messages. Home and End jump to either end. |
+| Enter | Inspect the full selected message. Esc returns to the list. |
+| `/`, then Enter | Find text. Use `n` and `N` for the next and previous matches. |
+| `f`, then Enter | Show rows containing the given text. Esc clears a search or filter. |
+| `q` or Ctrl+C | Leave the viewer and choose what to do next. |
 
-- Fuzzy command search with `/`, keyboard navigation, and numbered `1`–`7` shortcuts. Escape clears a palette filter before leaving.
-- Guided source selection for SocketCAN, USB-CAN, TCP/UDP gateways, and files.
-- Inline validation for paths, durations, addresses, formats, and PGNs.
-- Tab completion for local capture paths, interfaces, gateway addresses, CEL
-  filters, and durations; PGN search by name or number. Enter advances input fields.
-- A reviewable, copyable command preview before anything runs, plus explicit
-  confirmation before replacing an existing recording.
-- Terminal-aware colors, compact layouts for small terminals, contextual key help,
-  and a full-screen command palette that leaves the shell clean.
-- Readable results, progress counts, saved-file confirmation, and retained settings
-  for editing or retrying. Ctrl+C stops the running operation and saves captured data;
-  the next-action menu lets you continue or quit.
+The viewer keeps the latest 2,048 messages. Choose **Record traffic** to keep
+a full capture. Ctrl+C stops recording and saves the observations received so
+far. You can replay or validate a saved candump file directly from the results.
 
+### Accessible prompts
 
-Use `n2k tui --accessible` (or `N2K_ACCESSIBLE=1`) for screen-reader-friendly
-prompts. In forms, Escape or Ctrl+C cancels configuration and returns to workflow
-selection; Escape finishes or clears an active search first. Shift+Tab goes to
-the previous field. In accessible mode, follow the numbered prompts and use
-Ctrl+C to exit.
-
-Try an offline inspection from a source checkout, without connecting hardware:
-
-```bash
-n2k sniff --file testdata/sample.log --output text --filter 'pgn == 128267'
-n2k devices --file testdata/sample.log --output text
-n2k pgn heading --output text
-```
+Use `n2k tui --accessible` or set `N2K_ACCESSIBLE=1` for numbered prompts and
+line-by-line output. Enter accepts the value in brackets. Type `?` for help,
+`:back` to return to a field, `:cancel` for the menu, or `:quit` to exit.
+Use `:clear` to empty an optional input. The same source-specific questions
+and confirmations apply in both modes.
 
 ### Scriptable commands
 
@@ -147,7 +169,8 @@ command or flag after a typo.
 
 `devices` accepts the same source vocabulary as the other inspection commands.
 SocketCAN, USB, and TCP sources perform active discovery; files are scanned to
-completion; UDP is observed for `--wait`. Both `n2k devices --file …` and the
+completion; UDP is observed for `--wait`. In the TUI, **View messages from a device**
+lets you select an observed source address and inspect its traffic. Both `n2k devices --file …` and the
 more conversational `n2k devices list --file …` are valid. Capture files may
 be plain candump text or gzip-compressed.
 
@@ -167,8 +190,9 @@ n2k update --force             # reinstall the latest release
 n2k update --method homebrew   # override: homebrew, go, or binary
 ```
 
-The interactive command center checks for updates at most once every 24 hours
-and offers to install them before opening. Set `N2K_AUTO_UPDATE=1` to install
+**Check for updates** reports the release and installation method before
+offering to install. The default choice is **Later**. The interactive menu also
+checks at startup at most once every 24 hours. Set `N2K_AUTO_UPDATE=1` to install
 without the confirmation prompt, or `N2K_NO_UPDATE_CHECK=1` to disable the
 automatic check. Scriptable commands never perform implicit network requests or
 updates.
@@ -210,15 +234,20 @@ scaled physical values, SI units, and labels for common marine enumerations
 (with numeric fallbacks for other lookups).
 
 `record` writes replayable candump by default. Existing destinations require
-`--overwrite`; an input capture cannot also be the output, including through
-symlinks or hard links. The wizard suggests a fresh filename and asks before
-replacement. JSONL is a detailed export and cannot currently be replayed by n2k.
+`--overwrite` or a separate confirmation in the TUI. The input and output must
+be different files, including through symlinks and hard links. Replacement data
+is staged beside the original. A successful, nonempty recording replaces the
+original once writing finishes, including when you stop with Ctrl+C. An empty
+or failed run leaves the original intact. JSONL is a detailed export and
+cannot currently be replayed by n2k.
 Empty files and unsupported capture formats produce actionable errors.
 
 `devices`, `validate`, and `pgn` accept `--output text` for readable tables and
 summaries. The guided workflows default to readable output; scriptable commands
 keep JSON as their default. Validation JSON includes `undecodableByPgn`, and its
-text summary identifies the failing PGNs with an inspection command.
+text summary shows coverage and an inspection command for each affected PGN.
+After **Check decoding**, **Inspect undecodable messages** reopens the same
+capture with the selected PGN filter. A live source starts a new listening session.
 
 In JSON-lines mode, `record` retains each
 owned source observation, including adapter and network identity, source and
@@ -228,7 +257,7 @@ decode errors.
 
 ## Development
 
-Go 1.26.6 or newer and `just` are required.
+Go 1.26.12 or newer and `just` are required.
 
 ```bash
 just setup # first checkout only

@@ -668,3 +668,54 @@ func recordUpdateCheck(path string, checkedAt time.Time) error {
 	}
 	return os.WriteFile(path, data, 0o600)
 }
+
+// Both the optional startup check and the explicit menu action install the
+// exact release shown. Only an opted-in automatic check may skip the prompt.
+func (g *guide) checkUpdate(automatic bool) (bool, error) {
+	app := g.app
+	if automatic {
+		if app.updater == nil || !app.canUseTUI() || envTruthy("N2K_NO_UPDATE_CHECK") || envTruthy("CI") || currentBuildVersion().version == "dev" {
+			return false, nil
+		}
+		path, err := updateCheckCachePath()
+		if err != nil || !updateCheckDue(path, time.Now()) {
+			return false, nil
+		}
+		defer func() { _ = recordUpdateCheck(path, time.Now()) }()
+	} else {
+		_, _ = fmt.Fprintln(app.errOut, renderCommandPreview([]string{"update", "--check"}))
+		_, _ = fmt.Fprintln(app.errOut, "Checking GitHub releases…")
+	}
+	ctx, cancel := context.WithTimeout(g.ctx, updateCheckTimeout)
+	status, err := app.updater.Check(ctx, updateMethodAuto)
+	cancel()
+	if err != nil || !status.Found || !status.Available {
+		if automatic {
+			return false, nil
+		}
+		message := fmt.Sprintf("n2k %s is up to date.", status.CurrentVersion)
+		if !status.Found {
+			message = "No published releases are available."
+		}
+		if err != nil {
+			message = "Could not check for updates. Check your connection and try again.\n" + singleLine(err.Error())
+		}
+		_, err = g.ask(question{title: "Update check", hint: message, options: []choice{option("menu", "Main menu")}})
+		return false, err
+	}
+	if !automatic || !envTruthy("N2K_AUTO_UPDATE") {
+		answer, err := g.ask(question{title: "Install n2k " + status.LatestVersion + "?",
+			hint:    fmt.Sprintf("Current version  %s\nInstall via %s\n%s", status.CurrentVersion, status.Method, singleLine(status.ReleaseURL)),
+			options: []choice{option("later", "Later"), option("install", "Install "+status.LatestVersion)}})
+		if err != nil || answer != "install" {
+			return false, err
+		}
+	}
+	_, _ = fmt.Fprintf(app.errOut, "Updating n2k to %s via %s…\n", status.LatestVersion, status.Method)
+	if err := app.updater.Install(g.ctx, status, app.in, app.out, app.errOut); err != nil {
+		_, err = g.ask(question{title: "Update failed", hint: singleLine(err.Error()), options: []choice{option("menu", "Main menu")}})
+		return false, err
+	}
+	_, err = fmt.Fprintf(app.out, "Updated n2k to %s. Run n2k again to use the new version.\n", status.LatestVersion)
+	return true, err
+}

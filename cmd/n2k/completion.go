@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/open-ships/n2k"
 	"github.com/open-ships/n2k/pgn"
 )
 
@@ -282,7 +283,7 @@ func splitCompletionPath(prefix string) (displayDir, scanDir, base string) {
 	return displayDir, scanDir, base
 }
 
-func socketCANInterfaces() []completionItem {
+func detectedCANInterfaces() []completionItem {
 	var items []completionItem
 	interfaces, err := net.Interfaces()
 	if err == nil {
@@ -297,6 +298,11 @@ func socketCANInterfaces() []completionItem {
 			})
 		}
 	}
+	return items
+}
+
+func socketCANInterfaces() []completionItem {
+	items := detectedCANInterfaces()
 	if len(items) == 0 {
 		items = []completionItem{
 			{value: "can0", description: "primary SocketCAN interface"},
@@ -307,25 +313,11 @@ func socketCANInterfaces() []completionItem {
 }
 
 func completeUSBDevices(prefix string) []completionItem {
-	patterns := []string{
-		"/dev/ttyUSB*",
-		"/dev/ttyACM*",
-		"/dev/cu.usb*",
-		"/dev/cu.SLAB*",
-	}
-	seen := make(map[string]bool)
+	devices, _ := n2k.SerialDevices()
 	var items []completionItem
-	for _, pattern := range patterns {
-		matches, _ := filepath.Glob(pattern)
-		for _, match := range matches {
-			if seen[match] || !strings.HasPrefix(match, prefix) {
-				continue
-			}
-			seen[match] = true
-			items = append(items, completionItem{
-				value:       match,
-				description: "detected serial device",
-			})
+	for _, device := range devices {
+		if strings.HasPrefix(device.Name, prefix) {
+			items = append(items, completionItem{value: device.Name, description: "detected serial port"})
 		}
 	}
 	if len(items) == 0 && prefix != "" {

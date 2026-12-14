@@ -1,18 +1,232 @@
 package main
 
 import (
+	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
+	"strconv"
 	"sync/atomic"
 	"time"
 
-	"charm.land/huh/v2"
+	"github.com/charmbracelet/x/term"
 )
 
+func (app *cli) runInteractive(ctx context.Context, accessible bool) error {
+	g := &guide{app: app, ctx: ctx}
+	if accessible || envTruthy("N2K_ACCESSIBLE") {
+		g.lines = bufio.NewReader(app.in)
+		_, _ = fmt.Fprintln(app.errOut, "Enter accepts the default in brackets. Type ? for help, :back to go back, :cancel for the menu or :quit to exit.")
+	}
+	updated, err := g.checkUpdate(true)
+	if updated {
+		return err
+	}
+	for ctx.Err() == nil {
+		if err == errQuit {
+			return nil
+		}
+		if err != nil && err != errCancel && err != errBack {
+			return err
+		}
+		var command string
+		command, err = g.ask(menuQuestion())
+		if err == errCancel || err == errQuit {
+			return nil
+		}
+		if err != nil {
+			continue
+		}
+		err = g.workflow(defaultWizardConfig(command))
+	}
+	return nil
+}
+
+func (g *guide) workflow(c *wizardConfig) error {
+	start := ""
+	for {
+		if err := g.configure(c, start); err != nil {
+			return err
+		}
+		if c.command == "update" {
+			installed, err := g.checkUpdate(false)
+			if err == nil && installed {
+				return errQuit
+			}
+			return err
+		}
+		progress, runErr := g.execute(c)
+		if g.ctx.Err() != nil {
+			return nil
+		}
+		action, err := g.nextAction(c, progress, runErr)
+		if err == errBack {
+			start = "review"
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		start = "review"
+		switch action {
+		case "menu":
+			return nil
+		case "quit":
+			return errQuit
+		case "edit":
+			start = ""
+		case "fix":
+			start = c.source
+			if errors.Is(runErr, errDestination) {
+				start = "path"
+			}
+		case "filter":
+			start = "filter"
+		case "clear":
+			c.filterBy = "all"
+			c.unknown = true
+		case "new":
+			c.suggestPath()
+			start = "path"
+		case "replay", "validate":
+			path := c.outputPath
+			c = defaultWizardConfig(action)
+			c.file = path
+		case "inspect", "view", "device":
+			c.command = "sniff"
+			c.output, c.unknown, c.timing = "text", true, false
+		}
+	}
+}
+
+// Choosing a device or affected PGN is part of the result screen. Back should
+// return to those results without repeating a scan or sending a new request.
+func (g *guide) nextAction(c *wizardConfig, p *executionProgress, runErr error) (string, error) {
+	for {
+		action, err := g.ask(nextQuestion(c, p, runErr))
+		if err != nil {
+			return "", err
+		}
+		switch action {
+		case "view":
+			c.filterBy = "all"
+		case "device":
+			q := question{title: "Choose a source address", hint: "View messages from one of the addresses just observed."}
+			for _, device := range p.devices {
+				name, model := device.identity()
+				label := fmt.Sprintf("%d  %s", device.Address, name)
+				if device.ProductInfo != nil && device.ProductInfo.ModelId != "" {
+					label += " · " + model
+				}
+				q.options = append(q.options, option(strconv.Itoa(int(device.Address)), label))
+			}
+			address, err := g.ask(q)
+			if err == errBack {
+				continue
+			}
+			if err != nil {
+				return "", err
+			}
+			c.filterBy, c.address = "address", address
+		case "inspect":
+			q := question{title: "Which PGN would you like to inspect?"}
+			for _, n := range p.validation.affectedPGNs() {
+				q.options = append(q.options, option(strconv.FormatUint(uint64(n), 10), fmt.Sprintf("PGN %d  ·  %d undecodable", n, p.validation.UndecodableByPGN[n])))
+			}
+			number := q.options[0].value
+			if len(q.options) > 1 {
+				number, err = g.ask(q)
+				if err == errBack {
+					continue
+				}
+				if err != nil {
+					return "", err
+				}
+			}
+			c.filterBy, c.filter = "expression", "pgn == "+number
+		}
+		return action, nil
+	}
+}
+
+func nextQuestion(c *wizardConfig, p *executionProgress, runErr error) question {
+	q := question{title: "What next?", value: "menu"}
+	add := func(value, label string) { q.options = append(q.options, option(value, label)) }
+	switch {
+	case runErr != nil && !errors.Is(runErr, errStrict):
+		q.title = "Could not finish this run"
+		q.hint = singleLine(runErr.Error()) + "\nYour settings are preserved."
+		q.value = "fix"
+		switch {
+		case errors.Is(runErr, errDestination):
+			add("fix", "Choose a different output file")
+		case c.command == "pgn":
+			q.value = "edit"
+		default:
+			switch c.source {
+			case "usb":
+				q.title = "USB adapter error"
+				q.hint = fmt.Sprintf("Check that the USB adapter at %s is connected and accessible.\n%s", singleLine(c.usb), q.hint)
+				add("fix", "Choose another port")
+			case "interface":
+				q.hint = "Check that " + singleLine(c.iface) + " is a working CAN interface on Linux.\n" + q.hint
+				add("fix", "Change CAN interface")
+			case "file":
+				add("fix", "Choose another capture")
+			case "tcp", "udp":
+				q.hint = c.sourceLabel() + " · check the address, port and gateway format.\n" + q.hint
+				add("fix", "Check the gateway address")
+			default:
+				q.value = "edit"
+			}
+		}
+		add("retry", "Retry with these settings")
+	case c.command == "record":
+		if p.count.Load() > 0 && c.outputPath != "-" && c.recordFormat == "candump" {
+			add("replay", "Replay this capture")
+			add("validate", "Validate this capture")
+		}
+		add("new", "Record another capture")
+	case c.command == "validate":
+		if p.validation != nil && p.validation.Undecodable > 0 {
+			add("inspect", "Inspect undecodable messages")
+			q.value = "inspect"
+			if !c.offline() {
+				q.hint = "Inspecting a live source starts a new listening session."
+			}
+		}
+		add("view", "View all messages")
+	case c.command == "devices":
+		if len(p.devices) > 0 {
+			add("device", "View messages from a device")
+		}
+		add("retry", "Run again")
+	case c.command == "sniff" || c.command == "replay":
+		if p.count.Load() == 0 {
+			q.value = "filter"
+			add("clear", "Show all messages, including undecodable ones")
+		}
+		add("filter", "Change message filter")
+		add("retry", "Run again")
+	default:
+		add("retry", "Run again")
+	}
+	add("edit", "Edit settings")
+	add("menu", "Main menu")
+	add("quit", "Quit")
+	return q
+}
+
 type progressKey struct{}
-type executionProgress struct{ count atomic.Int64 }
+type executionProgress struct {
+	elapsed    time.Duration
+	stopped    bool
+	count      atomic.Int64
+	validation *validationSummary
+	devices    []deviceRecord
+}
 
 func countProgress(ctx context.Context) {
 	if progress, ok := ctx.Value(progressKey{}).(*executionProgress); ok {
@@ -20,141 +234,102 @@ func countProgress(ctx context.Context) {
 	}
 }
 
-func setProgress(ctx context.Context, count int) {
+func reportInventory(ctx context.Context, devices []deviceRecord) {
 	if progress, ok := ctx.Value(progressKey{}).(*executionProgress); ok {
-		progress.count.Store(int64(count))
+		progress.devices = devices
+		progress.count.Store(int64(len(devices)))
 	}
 }
 
-func (app *cli) executeInteractive(ctx context.Context, config *wizardConfig) error {
-	args := config.args()
-	_, _ = fmt.Fprintf(app.errOut, "\n%s\n", renderCommandPreview(args))
-	if config.command == "pgn" || config.command == "update" {
-		return app.ExecuteContext(ctx, args)
+func (g *guide) execute(c *wizardConfig) (*executionProgress, error) {
+	app := g.app
+	out := app.errOut
+	args := c.args()
+	p := &executionProgress{}
+	_, _ = fmt.Fprintf(out, "\n%s\n", singleLine(renderCommandPreview(args)))
+	if c.command == "pgn" {
+		return p, app.ExecuteContext(g.ctx, args)
 	}
-	runCtx, stop := signal.NotifyContext(ctx, os.Interrupt)
+	ctx, stop := signal.NotifyContext(g.ctx, os.Interrupt)
 	defer stop()
-	progress := &executionProgress{}
-	runCtx = context.WithValue(runCtx, progressKey{}, progress)
+	ctx = context.WithValue(ctx, progressKey{}, p)
 	started := time.Now()
-	_, _ = fmt.Fprintln(app.errOut, "Opening source. Ctrl+C stops this run and keeps captured data.")
-	done := make(chan struct{})
-	finished := make(chan struct{})
-	go func() {
-		defer close(finished)
-		ticker := time.NewTicker(time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-done:
-				return
-			case <-ticker.C:
-				count := progress.count.Load()
-				state := "receiving"
-				if count == 0 {
-					state = "waiting for matching traffic"
+	var err error
+	stream := c.command == "sniff" || c.command == "replay"
+	if stdout, ok := app.out.(*os.File); stream && g.lines == nil && ok && term.IsTerminal(stdout.Fd()) && app.canUseTUI() {
+		err = g.viewTraffic(ctx, c, p)
+	} else {
+		_, _ = fmt.Fprintln(out, "Opening source. Ctrl+C stops this run.")
+		if c.command == "record" {
+			_, _ = fmt.Fprintln(out, "Stopping saves the data captured so far.")
+		}
+		finished := make(chan struct{})
+		done := make(chan struct{})
+		go func() {
+			defer close(finished)
+			ticker := time.NewTicker(time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-done:
+					return
+				case <-ticker.C:
+					count := p.count.Load()
+					state := fmt.Sprintf("%d %s", count, c.progressUnit())
+					if count == 0 {
+						state = "Waiting for matching traffic"
+					}
+					if c.command == "devices" {
+						state = "Looking for devices"
+					}
+					_, _ = fmt.Fprintf(out, "  %s · %s elapsed\n", state, time.Since(started).Round(time.Second))
 				}
-				if config.command == "devices" {
-					state = "discovering devices"
-				}
-				_, _ = fmt.Fprintf(app.errOut, "  %s · %d %s · %s elapsed\n", state, count, config.progressUnit(), time.Since(started).Round(time.Second))
+			}
+		}()
+		err = app.ExecuteContext(ctx, args)
+		close(done)
+		<-finished
+		p.elapsed = time.Since(started)
+	}
+	count := p.count.Load()
+	switch {
+	case errors.Is(err, errStrict):
+		_, _ = fmt.Fprintln(out, err)
+	case err != nil:
+		if c.command == "record" && c.overwrite {
+			_, _ = fmt.Fprintln(out, "The previous recording was not replaced.")
+		}
+	case count == 0:
+		if c.command == "record" {
+			_, _ = fmt.Fprintln(out, "No observations received. No recording was saved.")
+		}
+		if stream {
+			_, _ = fmt.Fprintln(out, "No matching traffic was observed. Check the source or clear the filter.")
+		}
+	default:
+		state := "Finished"
+		if ctx.Err() != nil || p.stopped {
+			state = "Stopped"
+		}
+		_, _ = fmt.Fprintf(out, "%s: %d %s in %s.\n", state, count, c.progressUnit(), p.elapsed.Round(time.Millisecond))
+		if c.command == "record" {
+			if c.outputPath == "-" {
+				_, _ = fmt.Fprintln(out, "Capture written to stdout.")
+			} else {
+				_, _ = fmt.Fprintln(out, "Saved capture:", singleLine(expandPath(c.outputPath)))
 			}
 		}
-	}()
-	err := app.ExecuteContext(runCtx, args)
-	close(done)
-	<-finished // Finish status writes before starting the next interactive form.
-	count := progress.count.Load()
-	state := "Finished"
-	if runCtx.Err() != nil {
-		state = "Stopped"
 	}
-	if err != nil {
-		state = "Failed"
-	}
-	_, _ = fmt.Fprintf(app.errOut, "%s: %d %s in %s.\n", state, count, config.progressUnit(), time.Since(started).Round(time.Millisecond))
-	if config.command == "record" && err == nil {
-		if config.outputPath == "-" {
-			_, _ = fmt.Fprintln(app.errOut, "Capture written to stdout.")
-		} else {
-			_, _ = fmt.Fprintf(app.errOut, "Saved capture: %s\n", expandPath(config.outputPath))
-		}
-	}
-	if count == 0 && err == nil {
-		_, _ = fmt.Fprintln(app.errOut, "No matching traffic was observed. Check the source and filter; for decoding, try including unknown PGNs.")
-	}
-	return err
+	return p, err
 }
 
 func (config *wizardConfig) progressUnit() string {
-	if config.command == "record" {
+	switch config.command {
+	case "record":
 		return "observations saved"
+	case "devices":
+		return "source addresses"
+	default:
+		return "messages"
 	}
-	if config.command == "devices" {
-		return "devices"
-	}
-	return "messages"
-}
-
-func (app *cli) nextWorkflowAction(ctx context.Context, failed, accessible bool) (string, error) {
-	action := "another"
-	options := []huh.Option[string]{
-		huh.NewOption("Edit settings", "edit"),
-		huh.NewOption("Run again", "retry"),
-		huh.NewOption("Another workflow", "another"),
-		huh.NewOption("Quit", "quit"),
-	}
-	if failed {
-		action = "edit"
-		options[1] = huh.NewOption("Retry", "retry")
-	}
-	form := huh.NewForm(huh.NewGroup(huh.NewSelect[string]().Title("What next?").Options(options...).Value(&action)))
-	ok, err := app.runForm(ctx, form, accessible)
-	if !ok {
-		return "quit", err
-	}
-	return action, err
-}
-
-func freshCapturePath(now time.Time) string {
-	base := "capture-" + now.Format("20060102-150405")
-	for index := 0; ; index++ {
-		path := base + ".log"
-		if index > 0 {
-			path = fmt.Sprintf("%s-%d.log", base, index)
-		}
-		if _, err := os.Lstat(path); err != nil {
-			return path
-		}
-	}
-}
-
-func (app *cli) confirmOverwrite(ctx context.Context, config *wizardConfig, accessible bool) (bool, error) {
-	if config.command != "record" {
-		return true, nil
-	}
-	config.overwrite = false // Each run needs a fresh, explicit replacement choice.
-	inputPath := ""
-	if config.source == "file" {
-		inputPath = config.file
-	}
-	if err := checkRecordPaths(inputPath, config.outputPath); err != nil {
-		return false, err
-	}
-	if config.outputPath == "-" {
-		return true, nil
-	}
-	_, err := os.Lstat(expandPath(config.outputPath))
-	if os.IsNotExist(err) {
-		return true, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	form := huh.NewForm(huh.NewGroup(huh.NewConfirm().
-		Title("Replace the existing capture?").
-		Description(fmt.Sprintf("%s already exists. Replacing it erases its current contents.", config.outputPath)).
-		Affirmative("Replace").Negative("Keep file").Value(&config.overwrite)))
-	ok, err := app.runForm(ctx, form, accessible)
-	return ok && config.overwrite, err
 }
