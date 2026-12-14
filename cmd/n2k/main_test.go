@@ -72,7 +72,7 @@ func TestDevicesHelpAndSourcesDescribeTheSameCommand(t *testing.T) {
 	require.Contains(t, stdout, "capture.log.gz")
 
 	_, _, err = executeCommand(context.Background(), "devices")
-	require.EqualError(t, err, "exactly one source is required: --interface, --usb, --file, --tcp, or --udp")
+	require.EqualError(t, err, "exactly one source is required: --interface, --usb, --file, --sample, --tcp, or --udp")
 }
 
 func TestDevicesInventoriesPlainAndGzipCaptures(t *testing.T) {
@@ -431,22 +431,22 @@ func TestAutomaticUpdateCheckCache(t *testing.T) {
 }
 
 func TestPaletteSupportsKeyboardShortcuts(t *testing.T) {
-	model := newPaletteModel()
-	require.Contains(t, model.View().Content, "N2K COMMAND CENTER")
-	require.Contains(t, model.View().Content, "Sniff decoded traffic")
-	require.Equal(t, "Update n2k", commandPaletteItems()[6].title)
+	model := newPrompt(menuQuestion())
+	require.Contains(t, model.View().Content, "NMEA 2000")
+	require.Contains(t, model.View().Content, "View messages")
+	require.Equal(t, "Check for updates", menuQuestion().options[6].label)
 
 	updated, command := model.Update(tea.KeyPressMsg(tea.Key{Text: "3", Code: '3'}))
 	require.NotNil(t, command)
-	final := updated.(paletteModel)
-	require.Equal(t, "replay", final.selected)
-	require.False(t, final.canceled)
+	final := updated.(promptModel)
+	require.Equal(t, "replay", final.answer)
+	require.NoError(t, final.err)
 
-	model = newPaletteModel()
+	model = newPrompt(menuQuestion())
 	updated, command = model.Update(tea.KeyPressMsg(tea.Key{Text: "7", Code: '7'}))
 	require.NotNil(t, command)
-	final = updated.(paletteModel)
-	require.Equal(t, "update", final.selected)
+	final = updated.(promptModel)
+	require.Equal(t, "update", final.answer)
 }
 
 func TestWizardBuildsAReviewableCanonicalCommand(t *testing.T) {
@@ -478,7 +478,7 @@ func TestDevicesWizardBuildsPassiveCaptureInventory(t *testing.T) {
 	config := defaultWizardConfig("devices")
 	config.file = "capture.log.gz"
 
-	require.True(t, config.allowReadOnly)
+	require.False(t, config.activeDiscovery())
 	require.Equal(t, []string{
 		"devices",
 		"--file", "capture.log.gz",

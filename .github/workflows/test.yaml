@@ -17,6 +17,7 @@ jobs:
     uses: open-ships/ci/.github/workflows/check-go.yaml@95d4b3ed5452a99525c240688de146553e57cee0 # shared CI v1.2.0 candidate
     with:
       runner: ${{ matrix.os }}
+      go-version: "1.26.12"
       command: |
         go test ./...
         install_dir="$RUNNER_TEMP/n2k-install"
@@ -46,17 +47,20 @@ jobs:
   race:
     uses: open-ships/ci/.github/workflows/check-go.yaml@95d4b3ed5452a99525c240688de146553e57cee0 # shared CI v1.2.0 candidate
     with:
+      go-version: "1.26.12"
       command: |
         go test -race ./...
 
   lint:
     uses: open-ships/ci/.github/workflows/check-go.yaml@95d4b3ed5452a99525c240688de146553e57cee0 # shared CI v1.2.0 candidate
     with:
+      go-version: "1.26.12"
       lint: true
 
   secure:
     uses: open-ships/ci/.github/workflows/check-go.yaml@95d4b3ed5452a99525c240688de146553e57cee0 # shared CI v1.2.0 candidate
     with:
+      go-version: "1.26.12"
       security: true
       gosec-excludes: G115
       gosec-exclude-generated: false

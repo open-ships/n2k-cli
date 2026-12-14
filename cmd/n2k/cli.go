@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/charmbracelet/x/term"
-	"github.com/open-ships/n2k"
 )
 
 type flagKind uint8
@@ -155,91 +154,8 @@ func (app *cli) runParsed(ctx context.Context, parsed parsedCommand) error {
 	switch parsed.spec.name {
 	case "tui":
 		return app.runInteractive(ctx, parsed.boolValue("accessible"))
-	case "sniff":
-		source, _, cleanup, err := preparedSource(ctx, parsed, true)
-		if err != nil {
-			return err
-		}
-		defer cleanup()
-		return runSniff(
-			ctx,
-			app.out,
-			source,
-			parsed.stringValue("filter"),
-			parsed.boolValue("unknown"),
-			parsed.stringValue("output"),
-		)
-	case "record":
-		if err := checkRecordPaths(parsed.stringValue("file"), parsed.stringValue("out")); err != nil {
-			return err
-		}
-		source, _, cleanup, err := preparedSource(ctx, parsed, true)
-		if err != nil {
-			return err
-		}
-		defer cleanup()
-		return runRecord(
-			ctx,
-			app.out,
-			source,
-			parsed.stringValue("file"),
-			parsed.stringValue("out"),
-			parsed.stringValue("output-format"),
-			parsed.boolValue("overwrite"),
-		)
-	case "replay":
-		file := parsed.stringValue("file")
-		if file != "" && len(parsed.positionals) != 0 {
-			return errors.New("pass a capture either positionally or with --file, not both")
-		}
-		if file == "" && len(parsed.positionals) == 1 {
-			file = parsed.positionals[0]
-		}
-		if file == "" {
-			return errors.New("a candump capture path is required")
-		}
-		file, cleanup, err := prepareCapture(ctx, file)
-		if err != nil {
-			return err
-		}
-		defer cleanup()
-		return runReplay(
-			ctx,
-			app.out,
-			file,
-			parsed.boolValue("timing"),
-			parsed.stringValue("filter"),
-			parsed.boolValue("unknown"),
-			parsed.stringValue("output"),
-		)
-	case "validate":
-		source, _, cleanup, err := preparedSource(ctx, parsed, true)
-		if err != nil {
-			return err
-		}
-		defer cleanup()
-		return runValidate(ctx, app.out, source, parsed.boolValue("strict"), parsed.stringValue("output"))
-	case "devices":
-		if len(parsed.positionals) == 1 && parsed.positionals[0] != "list" {
-			return fmt.Errorf("unknown devices action %q: use \"list\"", parsed.positionals[0])
-		}
-		source, values, cleanup, err := preparedSource(ctx, parsed, true)
-		if err != nil {
-			return err
-		}
-		defer cleanup()
-		wait, err := parsed.durationValue("wait")
-		if err != nil {
-			return err
-		}
-		claimTimeout, err := parsed.durationValue("claim-timeout")
-		if err != nil {
-			return err
-		}
-		if values.file != "" || values.udp != "" {
-			return runPassiveDevices(ctx, app.out, source, wait, values.udp != "", parsed.stringValue("output"))
-		}
-		return runActiveDevices(ctx, app.out, source, values.tcp != "", wait, claimTimeout, parsed.stringValue("output"))
+	case "sniff", "replay", "record", "validate", "devices":
+		return app.runSource(ctx, parsed)
 	case "pgn":
 		return runPGN(app.out, parsed.positionals[0], parsed.stringValue("output"))
 	case "completion":
@@ -255,36 +171,48 @@ func (app *cli) runParsed(ctx context.Context, parsed parsedCommand) error {
 	}
 }
 
-func preparedSource(ctx context.Context, parsed parsedCommand, allowReadOnly bool) (n2k.Option, sourceFlagValues, func(), error) {
-	values := sourceValues(parsed, allowReadOnly)
-	if _, err := values.option(); err != nil {
-		return nil, values, func() {}, err
+func (app *cli) runSource(ctx context.Context, parsed parsedCommand) error {
+	if parsed.spec.name == "devices" && len(parsed.positionals) == 1 && parsed.positionals[0] != "list" {
+		return fmt.Errorf("unknown devices action %q: use \"list\"", parsed.positionals[0])
 	}
-	cleanup, err := values.prepareCapture(ctx)
+	source, err := parsed.trafficSource()
 	if err != nil {
-		return nil, values, func() {}, err
+		return err
 	}
-	source, err := values.option()
+	if parsed.spec.name == "record" {
+		if err := checkRecordPaths(parsed.stringValue("file"), parsed.stringValue("out")); err != nil {
+			return fmt.Errorf("%w: %w", errDestination, err)
+		}
+	}
+	opt, cleanup, err := source.open(ctx, parsed.boolValue("timing"))
 	if err != nil {
-		cleanup()
-		return nil, values, func() {}, err
+		return err
 	}
-	return source, values, cleanup, nil
-}
-
-func sourceValues(parsed parsedCommand, allowReadOnly bool) sourceFlagValues {
-	values := sourceFlagValues{
-		iface:  parsed.stringValue("interface"),
-		usb:    parsed.stringValue("usb"),
-		tcp:    parsed.stringValue("tcp"),
-		format: parsed.stringValue("format"),
+	defer cleanup()
+	output := parsed.stringValue("output")
+	switch parsed.spec.name {
+	case "sniff", "replay":
+		return runSniff(ctx, app.out, opt, parsed.stringValue("filter"), parsed.boolValue("unknown"), output)
+	case "record":
+		return runRecord(ctx, app.out, opt, parsed.stringValue("file"), parsed.stringValue("out"), parsed.stringValue("output-format"), parsed.boolValue("overwrite"))
+	case "validate":
+		return runValidate(ctx, app.out, opt, parsed.boolValue("strict"), output, source.args())
+	case "devices":
+		wait, err := parsed.durationValue("wait")
+		if err != nil {
+			return err
+		}
+		claimTimeout, err := parsed.durationValue("claim-timeout")
+		if err != nil {
+			return err
+		}
+		if source.activeDiscovery() {
+			return runActiveDevices(ctx, app.out, opt, source.kind == "tcp", wait, claimTimeout, output)
+		}
+		return runPassiveDevices(ctx, app.out, opt, wait, source.kind == "udp", output)
+	default:
+		return fmt.Errorf("no source workflow for %q", parsed.spec.name)
 	}
-	if allowReadOnly {
-		values.file = parsed.stringValue("file")
-		values.udp = parsed.stringValue("udp")
-		values.timing = parsed.boolValue("timing")
-	}
-	return values
 }
 
 func (app *cli) canUseTUI() bool {
@@ -471,10 +399,12 @@ func commandSpecs() []commandSpec {
 			minArgs: 0,
 			maxArgs: 1,
 			examples: []string{
+				"n2k replay --sample --output text",
 				"n2k replay capture.log",
 				"n2k replay --file capture.log --timing=false --unknown",
 			},
 			flags: []flagSpec{
+				sampleFlag(),
 				{name: "file", valueName: "path", description: "capture file (or pass it positionally)", file: true},
 				{name: "timing", kind: boolFlag, defaultVal: "true", description: "pace by capture timestamps"},
 				{name: "filter", short: "f", valueName: "expression", description: "CEL filter expression"},
@@ -577,9 +507,14 @@ func commandSpecs() []commandSpec {
 	}
 }
 
+func sampleFlag() flagSpec {
+	return flagSpec{name: "sample", kind: boolFlag, description: "use the built-in capture without hardware"}
+}
+
 func readSourceFlags() []flagSpec {
 	return append(
 		writableSourceFlags(),
+		sampleFlag(),
 		flagSpec{name: "file", valueName: "path", description: "candump -L/-l capture file (plain or gzip)", file: true},
 		flagSpec{name: "udp", valueName: "address", description: "UDP listen address, e.g. :1457"},
 		flagSpec{name: "timing", kind: boolFlag, defaultVal: "false", description: "with --file, pace by capture timestamps"},
@@ -630,14 +565,15 @@ func writeRootHelp(out io.Writer) error {
 		_, _ = fmt.Fprintf(writer, "  %s\t%s\n", spec.name, spec.summary)
 	}
 	_, _ = fmt.Fprintln(writer)
-	_, _ = fmt.Fprintln(writer, "Developer experience:")
-	_, _ = fmt.Fprintln(writer, "  • Run without arguments for a searchable Bubble Tea command palette.")
+	_, _ = fmt.Fprintln(writer, "Getting started:")
+	_, _ = fmt.Fprintln(writer, "  • Run n2k for the interactive menu or n2k tui --accessible for numbered prompts.")
 	_, _ = fmt.Fprintln(writer, "  • Use n2k help <command> for flags, defaults, choices, and examples.")
 	_, _ = fmt.Fprintln(writer, "  • Enable shell completion with n2k completion <shell>.")
-	_, _ = fmt.Fprintln(writer, "  • Check and install releases with n2k update.")
+	_, _ = fmt.Fprintln(writer, "  • Check for a release with n2k update --check. Install with n2k update.")
 	_, _ = fmt.Fprintln(writer, "  • Remove n2k and its update cache with n2k uninstall.")
 	_, _ = fmt.Fprintln(writer)
 	_, _ = fmt.Fprintln(writer, "Examples:")
+	_, _ = fmt.Fprintln(writer, "  n2k sniff --sample --output text --filter 'pgn == 128267'")
 	_, _ = fmt.Fprintln(writer, "  n2k sniff --tcp 192.168.4.1:1457")
 	_, _ = fmt.Fprintln(writer, "  n2k record -i can0 --out capture.log")
 	_, _ = fmt.Fprintln(writer, "  n2k replay capture.log --timing=false")

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -83,6 +84,17 @@ func schemaConfidence(info *pgn.PgnInfo) string {
 	return "partial"
 }
 
+func (device deviceRecord) identity() (string, string) {
+	manufacturer, model := "Unknown", "Not observed"
+	if device.Name != nil {
+		manufacturer = pgn.ManufacturerCodeConst(device.Name.ManufacturerCode).String()
+	}
+	if device.ProductInfo != nil && device.ProductInfo.ModelId != "" {
+		model = device.ProductInfo.ModelId
+	}
+	return singleLine(manufacturer), singleLine(model)
+}
+
 func writeDevices(out io.Writer, devices []deviceRecord, format string) error {
 	if format != messageOutputText {
 		return encodeDevices(out, devices)
@@ -91,39 +103,53 @@ func writeDevices(out io.Writer, devices []deviceRecord, format string) error {
 		_, err := fmt.Fprintln(out, "No devices observed. Try a longer discovery window or a different source.")
 		return err
 	}
+	identified, models := 0, 0
+	for _, device := range devices {
+		if device.Name != nil {
+			identified++
+		}
+		if device.ProductInfo != nil && device.ProductInfo.ModelId != "" {
+			models++
+		}
+	}
+	_, _ = fmt.Fprintf(out, "%d source addresses · %d identities · %d models observed\n", len(devices), identified, models)
+	if models == 0 {
+		_, _ = fmt.Fprintln(out, "No model information was observed in this traffic.")
+	}
 	writer := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
 	_, _ = fmt.Fprintln(writer, "ADDRESS\tMANUFACTURER\tMODEL\tLAST SEEN")
 	for _, device := range devices {
-		manufacturer, model := "Unknown", "Not observed"
-		if device.Name != nil {
-			manufacturer = pgn.ManufacturerCodeConst(device.Name.ManufacturerCode).String()
-		}
-		if device.ProductInfo != nil && device.ProductInfo.ModelId != "" {
-			model = device.ProductInfo.ModelId
-		}
-		_, _ = fmt.Fprintf(writer, "%d\t%s\t%s\t%s\n", device.Address, singleLine(manufacturer), singleLine(model), device.LastSeen.Format("2006-01-02 15:04:05 MST"))
+		manufacturer, model := device.identity()
+		_, _ = fmt.Fprintf(writer, "%d\t%s\t%s\t%s\n", device.Address, manufacturer, model, device.LastSeen.Format("2006-01-02 15:04:05 MST"))
 	}
 	return writer.Flush()
 }
 
-func writeValidation(out io.Writer, summary validationSummary, format string) error {
+func (s validationSummary) affectedPGNs() []uint32 {
+	numbers := make([]uint32, 0, len(s.UndecodableByPGN))
+	for number := range s.UndecodableByPGN {
+		numbers = append(numbers, number)
+	}
+	sort.Slice(numbers, func(i, j int) bool { return numbers[i] < numbers[j] })
+	return numbers
+}
+
+func writeValidation(out io.Writer, summary validationSummary, format string, source []string) error {
 	if format != messageOutputText {
 		encoder := json.NewEncoder(out)
 		encoder.SetIndent("", "  ")
 		return encoder.Encode(summary)
 	}
-	writer := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
-	_, _ = fmt.Fprintf(writer, "%d messages · %d decoded · %d undecodable\n", summary.Messages, summary.Typed, summary.Undecodable)
-	if summary.Undecodable > 0 {
-		_, _ = fmt.Fprintln(writer, "\nPGN\tUNDECODABLE\tINSPECT")
-		numbers := make([]uint32, 0, len(summary.UndecodableByPGN))
-		for number := range summary.UndecodableByPGN {
-			numbers = append(numbers, number)
-		}
-		sort.Slice(numbers, func(i, j int) bool { return numbers[i] < numbers[j] })
-		for _, number := range numbers {
-			_, _ = fmt.Fprintf(writer, "%d\t%d\tn2k sniff --file <capture> --unknown --filter 'pgn == %d'\n", number, summary.UndecodableByPGN[number], number)
-		}
+	if summary.Messages == 0 {
+		_, err := fmt.Fprintln(out, "No messages were received. Check the source and try again.")
+		return err
+	}
+	writer := bufio.NewWriter(out)
+	_, _ = fmt.Fprintf(writer, "Validation complete\n%d messages · %d decoded · %d undecodable\nDecoder coverage  %.1f%%\n", summary.Messages, summary.Typed, summary.Undecodable, 100*float64(summary.Typed)/float64(summary.Messages))
+	for _, number := range summary.affectedPGNs() {
+		args := append([]string{"sniff"}, source...)
+		args = append(args, "--unknown", "--filter", fmt.Sprintf("pgn == %d", number), "--output", "text")
+		_, _ = fmt.Fprintf(writer, "\nPGN %d · %d undecodable\n%s\n", number, summary.UndecodableByPGN[number], renderCommandPreview(args))
 	}
 	return writer.Flush()
 }

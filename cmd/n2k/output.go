@@ -73,7 +73,15 @@ func formatTypedMessage(message pgn.Message) string {
 		_, _ = fmt.Fprintf(&text, " src=%d", carrier.MessageInfo().SourceId)
 	}
 
-	descriptors := messageFieldDescriptors(message.PGNNumber(), typeName)
+	writeFields(&text, messageValue, messageFieldDescriptors(message.PGNNumber(), typeName))
+	text.WriteByte('}')
+	return text.String()
+}
+
+// Repeating field groups use the parent PGN's field numbers and units too.
+// Formatting them here avoids embedding a second, raw JSON representation.
+func writeFields(text *strings.Builder, messageValue reflect.Value, descriptors map[int]*pgn.FieldDescriptor) {
+	structValue := messageValue.Elem()
 	for index := 0; index < structValue.NumField(); index++ {
 		structField := structValue.Type().Field(index)
 		if structField.Name == "Info" {
@@ -87,11 +95,22 @@ func formatTypedMessage(message pgn.Message) string {
 		if name == "" || name == "-" {
 			continue
 		}
-		descriptor := descriptors[fieldOrder(structField)]
-		_, _ = fmt.Fprintf(&text, " %s=%s", name, formatTypedField(messageValue, structField, fieldValue, descriptor))
+		_, _ = fmt.Fprintf(text, " %s=", name)
+		if fieldValue.Kind() == reflect.Slice && fieldValue.Type().Elem().Kind() == reflect.Struct && strings.HasPrefix(structField.Tag.Get("n2k"), "rep") {
+			text.WriteByte('[')
+			for i := 0; i < fieldValue.Len(); i++ {
+				if i > 0 {
+					text.WriteString(", ")
+				}
+				text.WriteByte('{')
+				writeFields(text, fieldValue.Index(i).Addr(), descriptors)
+				text.WriteString(" }")
+			}
+			text.WriteByte(']')
+			continue
+		}
+		text.WriteString(formatTypedField(messageValue, structField, fieldValue, descriptors[fieldOrder(structField)]))
 	}
-	text.WriteByte('}')
-	return text.String()
 }
 
 func messageFieldDescriptors(number uint32, typeName string) map[int]*pgn.FieldDescriptor {
@@ -137,6 +156,9 @@ func formatTypedField(message reflect.Value, field reflect.StructField, value re
 		return formatted
 	}
 
+	if reason, ok := value.Interface().(error); ok {
+		return strconv.Quote(reason.Error())
+	}
 	value = indirectValue(value)
 	if !value.IsValid() {
 		return "null"

@@ -19,33 +19,7 @@ import (
 	"github.com/open-ships/n2k/pgn"
 )
 
-type sourceFlagValues struct {
-	iface  string
-	usb    string
-	file   string
-	tcp    string
-	udp    string
-	format string
-	timing bool
-}
-
 const maxExpandedCaptureBytes int64 = 16 << 30
-
-func (values sourceFlagValues) option() (n2k.Option, error) {
-	return sourceOption(values.iface, values.usb, values.file, values.tcp, values.udp, values.format, values.timing)
-}
-
-func (values *sourceFlagValues) prepareCapture(ctx context.Context) (func(), error) {
-	if values.file == "" {
-		return func() {}, nil
-	}
-	path, cleanup, err := prepareCapture(ctx, values.file)
-	if err != nil {
-		return func() {}, err
-	}
-	values.file = path
-	return cleanup, nil
-}
 
 // prepareCapture transparently expands gzip captures to a private temporary
 // file. n2k.File owns candump parsing, so keeping decompression at this
@@ -128,12 +102,17 @@ func runSniff(ctx context.Context, out io.Writer, source n2k.Option, expression 
 			return receiveErr
 		}
 		if err := writer.Write(message); err != nil {
+			if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+				return nil
+			}
 			return err
 		}
 		countProgress(ctx)
 	}
 	return nil
 }
+
+var errDestination = errors.New("cannot save recording")
 
 func runRecord(ctx context.Context, stdout io.Writer, source n2k.Option, inputPath, outputPath, outputFormat string, overwrite bool) (resultErr error) {
 	if outputFormat != "candump" && outputFormat != "jsonl" {
@@ -142,11 +121,16 @@ func runRecord(ctx context.Context, stdout io.Writer, source n2k.Option, inputPa
 
 	writer, closeWriter, err := outputWriter(inputPath, outputPath, stdout, overwrite)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", errDestination, err)
 	}
-	defer func() { resultErr = errors.Join(resultErr, closeWriter()) }()
 	buffered := bufio.NewWriter(writer)
-	defer func() { resultErr = errors.Join(resultErr, buffered.Flush()) }()
+	wrote := false
+	defer func() {
+		flushErr := buffered.Flush()
+		if err := errors.Join(flushErr, closeWriter(wrote, resultErr == nil && flushErr == nil)); err != nil {
+			resultErr = errors.Join(resultErr, fmt.Errorf("%w: %w", errDestination, err))
+		}
+	}()
 	encoder := json.NewEncoder(buffered)
 	for observation, observeErr := range n2k.Observe(ctx, source) {
 		if observeErr != nil {
@@ -159,47 +143,18 @@ func runRecord(ctx context.Context, stdout io.Writer, source n2k.Option, inputPa
 			if err := encoder.Encode(observation); err != nil {
 				return fmt.Errorf("encoding observation: %w", err)
 			}
-			countProgress(ctx)
-			continue
+		} else {
+			if observation.Frame == nil {
+				continue
+			}
+			if _, err := fmt.Fprintln(buffered, formatCandump(observation)); err != nil {
+				return fmt.Errorf("writing capture: %w", err)
+			}
 		}
-		if observation.Frame == nil {
-			continue
-		}
-		if _, err := fmt.Fprintln(buffered, formatCandump(observation)); err != nil {
-			return fmt.Errorf("writing capture: %w", err)
-		}
+		wrote = true
 		countProgress(ctx)
 	}
 	return nil // Deferred flush and close report errors, including after cancellation.
-}
-
-func outputWriter(inputPath, path string, stdout io.Writer, overwrite bool) (io.Writer, func() error, error) {
-	if path == "" || path == "-" {
-		return stdout, func() error { return nil }, nil
-	}
-	path = expandPath(path)
-	flags := os.O_CREATE | os.O_WRONLY | os.O_EXCL
-	if overwrite {
-		flags = os.O_CREATE | os.O_WRONLY
-	}
-	file, err := os.OpenFile(path, flags, 0o600) // #nosec G304 -- the CLI writes the operator-selected capture path.
-	if err != nil {
-		if errors.Is(err, os.ErrExist) {
-			return nil, nil, fmt.Errorf("output %q already exists; choose a new path or use --overwrite to replace it", path)
-		}
-		return nil, nil, fmt.Errorf("opening output: %w", err)
-	}
-	if err := checkOutputFile(inputPath, file); err != nil {
-		_ = file.Close()
-		return nil, nil, err
-	}
-	if overwrite {
-		if err := file.Truncate(0); err != nil {
-			_ = file.Close()
-			return nil, nil, fmt.Errorf("replacing output: %w", err)
-		}
-	}
-	return file, file.Close, nil
 }
 
 func formatCandump(observation n2k.Observation) string {
@@ -216,37 +171,6 @@ func formatCandump(observation n2k.Observation) string {
 	return fmt.Sprintf("(%d.%06d) %s %08X#%s", timestamp.Unix(), timestamp.Nanosecond()/1000, network, frame.ID, data)
 }
 
-func runReplay(ctx context.Context, out io.Writer, file string, timing bool, expression string, includeUnknown bool, outputFormat string) error {
-	var fileOpts []n2k.FileOption
-	if timing {
-		fileOpts = append(fileOpts, n2k.OriginalTiming())
-	}
-	opts := []n2k.Option{n2k.File(file, fileOpts...)}
-	if expression != "" {
-		opts = append(opts, n2k.Filter(expression))
-	}
-	if includeUnknown {
-		opts = append(opts, n2k.IncludeUnknown())
-	}
-	writer, err := newMessageWriter(out, outputFormat)
-	if err != nil {
-		return err
-	}
-	for message, receiveErr := range n2k.Receive(ctx, opts...) {
-		if receiveErr != nil {
-			if ctx.Err() != nil {
-				return nil
-			}
-			return receiveErr
-		}
-		if err := writer.Write(message); err != nil {
-			return err
-		}
-		countProgress(ctx)
-	}
-	return nil
-}
-
 type validationSummary struct {
 	Messages         int            `json:"messages"`
 	Typed            int            `json:"typed"`
@@ -255,7 +179,9 @@ type validationSummary struct {
 	UndecodableByPGN map[uint32]int `json:"undecodableByPgn"`
 }
 
-func runValidate(ctx context.Context, out io.Writer, source n2k.Option, strict bool, outputFormat string) error {
+var errStrict = errors.New("strict check failed")
+
+func runValidate(ctx context.Context, out io.Writer, source n2k.Option, strict bool, format string, sourceArgs []string) error {
 	summary := validationSummary{ByPGN: make(map[uint32]int), UndecodableByPGN: make(map[uint32]int)}
 	for message, receiveErr := range n2k.Receive(ctx, source, n2k.IncludeUnknown()) {
 		if receiveErr != nil {
@@ -277,11 +203,14 @@ func runValidate(ctx context.Context, out io.Writer, source n2k.Option, strict b
 			summary.ByPGN[carrier.MessageInfo().PGN]++
 		}
 	}
-	if err := writeValidation(out, summary, outputFormat); err != nil {
+	if progress, ok := ctx.Value(progressKey{}).(*executionProgress); ok {
+		progress.validation = &summary
+	}
+	if err := writeValidation(out, summary, format, sourceArgs); err != nil {
 		return err
 	}
 	if strict && summary.Undecodable > 0 {
-		return fmt.Errorf("%d undecodable messages; see undecodableByPgn for the failing PGNs", summary.Undecodable)
+		return fmt.Errorf("%w. Could not decode %d of %d messages", errStrict, summary.Undecodable, summary.Messages)
 	}
 	return nil
 }
@@ -328,7 +257,7 @@ func runActiveDevices(ctx context.Context, out io.Writer, source n2k.Option, rec
 			ConfigInfo:  device.ConfigInfo,
 		})
 	}
-	setProgress(ctx, len(records))
+	reportInventory(ctx, records)
 	return writeDevices(out, records, outputFormat)
 }
 
@@ -351,7 +280,7 @@ func runPassiveDevices(ctx context.Context, out io.Writer, source n2k.Option, wa
 		inventory.observe(message)
 	}
 	records := inventory.snapshot()
-	setProgress(ctx, len(records))
+	reportInventory(ctx, records)
 	return writeDevices(out, records, outputFormat)
 }
 
@@ -505,48 +434,6 @@ func runPGN(out io.Writer, value, outputFormat string) error {
 		return nil
 	}
 	return encoder.Encode(infos)
-}
-
-// sourceOption converts mutually exclusive source flags into the one n2k
-// source Option they select.
-func sourceOption(iface, usb, file, tcp, udp, format string, timing bool) (n2k.Option, error) {
-	stream, err := streamFormat(format)
-	if err != nil {
-		return nil, err
-	}
-	var sources []n2k.Option
-	if iface != "" {
-		sources = append(sources, n2k.CAN(iface))
-	}
-	if usb != "" {
-		sources = append(sources, n2k.USB(usb))
-	}
-	if file != "" {
-		var fileOpts []n2k.FileOption
-		if timing {
-			fileOpts = append(fileOpts, n2k.OriginalTiming())
-		}
-		sources = append(sources, n2k.File(file, fileOpts...))
-	}
-	if tcp != "" {
-		if err := addressValidator("TCP")(tcp); err != nil {
-			return nil, err
-		}
-		sources = append(sources, n2k.TCP(tcp, stream))
-	}
-	if udp != "" {
-		if err := addressValidator("UDP")(udp); err != nil {
-			return nil, err
-		}
-		sources = append(sources, n2k.UDP(udp, stream))
-	}
-	if len(sources) != 1 {
-		return nil, errors.New("exactly one source is required: --interface, --usb, --file, --tcp, or --udp")
-	}
-	if timing && file == "" {
-		return nil, errors.New("--timing only applies to --file sources")
-	}
-	return sources[0], nil
 }
 
 func streamFormat(name string) (n2k.StreamFormat, error) {

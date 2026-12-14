@@ -100,8 +100,15 @@ install_binary() {
 		tar -xOzf "$temporary_dir/$archive_name" "$binary_name" >"$extracted"
 		;;
 	zip)
-		need unzip
-		unzip -p "$temporary_dir/$archive_name" "$binary_name" >"$extracted"
+		# Git Bash may lack unzip and put GNU tar ahead of Windows' ZIP-capable tar.
+		windows_tar="${SYSTEMROOT:-${SystemRoot:-C:/Windows}}/System32/tar.exe"
+		if command -v unzip >/dev/null 2>&1; then
+			unzip -p "$temporary_dir/$archive_name" "$binary_name" >"$extracted"
+		elif [ -x "$windows_tar" ]; then
+			(cd "$temporary_dir" && "$windows_tar" -xOf "$archive_name" "$binary_name") >"$extracted"
+		else
+			fail "install unzip or use the tar.exe included with Windows to extract $archive_name"
+		fi
 		;;
 	esac
 

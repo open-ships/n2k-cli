@@ -11,3 +11,10 @@ Frames whose PGNs carry vessel position, routes, or identity (GNSS position,
 AIS, DSC, waypoint data) were removed for privacy, along with a few
 high-rate proprietary PGNs that add volume without adding variety. Everything
 else is byte-for-byte as it appeared on the wire.
+
+The CLI embeds this capture for the offline `--sample` source. It is the same
+data available through **Try the sample capture** in the interactive menu.
+
+`undecodable.log` pairs a water depth frame with a synthetic unknown PGN.
+It exercises strict validation and the filtered inspection command without
+depending on gaps in the sample capture's decoder coverage.
